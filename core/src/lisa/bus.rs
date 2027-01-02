@@ -69,6 +69,10 @@ const VIA_WAITS_2_10: Ticks = 3;
 /// (050-4009-H sheets 2 and 5).
 const CPU_BOARD_WAITS: Ticks = 1;
 
+/// Time after which an access that nothing answers ends in a bus error: 56 us, from the 5.1K
+/// and .01 uF of the timer (050-4009-H sheet 3). The Lisa Hardware Manual has 30 to 300 us.
+const BUS_TIMEOUT: Ticks = 286;
+
 /// Size of the physical main memory space
 const RAM_SPACE: usize = 2 * 1024 * 1024;
 
@@ -135,6 +139,10 @@ pub struct LisaBus {
     soft_error: bool,
     /// A read found bad parity, or DIAG2 forced an error: NMI
     hard_error: bool,
+    /// An access has waited for BUS_TIMEOUT
+    bus_timer_expired: bool,
+    /// An access ended by the bus timeout, until the error address is read
+    bus_timeout: bool,
     /// A15-A20, A6-A14 and access type of the last hard error
     error_address: u16,
     /// The NMI button, or the key programmed in the COPS
@@ -208,6 +216,8 @@ impl LisaBus {
             bad_parity: None,
             soft_error: false,
             hard_error: false,
+            bus_timer_expired: false,
+            bus_timeout: false,
             error_address: 0,
             nmi: false,
             access_ahead: 0,
@@ -666,6 +676,22 @@ impl LisaBus {
         }
     }
 
+    /// An I/O access that nothing answers waits for the bus timeout, then ends in a bus error
+    fn time_bus(&mut self, response: BusResponse) -> BusResponse {
+        let expired = std::mem::take(&mut self.bus_timer_expired);
+        match response {
+            BusResponse::BusError if expired => {
+                self.bus_timeout = true;
+                response
+            }
+            BusResponse::BusError => {
+                self.bus_timer_expired = true;
+                BusResponse::Stall(BUS_TIMEOUT)
+            }
+            _ => response,
+        }
+    }
+
     /// DIAG1 and DIAG2 make an error on any write of the CPU, as the gates on sheet 5 of
     /// 050-4009-H have it. The Lisa Hardware Manual only has them do it on writes to memory.
     fn force_errors(&mut self) {
@@ -674,10 +700,11 @@ impl LisaBus {
     }
 
     /// System status: errors, and bits from the video. The error bits are active
-    /// low. Bit 3, the bus timeout, never comes on. Bit 6 is low with the inverse video option.
+    /// low. Bit 6 is low with the inverse video option.
     fn status(&self) -> u16 {
-        0xC8 | u16::from(!self.soft_error)
+        0xC0 | u16::from(!self.soft_error)
             | (if self.hard_error { 0 } else { 1 << 1 })
+            | (if self.bus_timeout { 0 } else { 1 << 3 })
             | self.video.status(&self.ram, self.access_ahead)
     }
 
@@ -697,7 +724,10 @@ impl LisaBus {
                 Some(0)
             }
             0xE800..=0xEFFF => Some(Self::register_lane(addr, len, u16::from(self.video.latch))),
-            0xF000..=0xF7FF => Some(Self::register_lane(addr, len, self.error_address)),
+            0xF000..=0xF7FF => {
+                self.bus_timeout = false;
+                Some(Self::register_lane(addr, len, self.error_address))
+            }
             0xF800..=0xFFFF => Some(Self::register_lane(addr, len, self.status())),
             0xC000..=0xFFFF => {
                 debug!("I/O read {:04X}", addr);
@@ -769,7 +799,10 @@ impl Bus<Address, Byte> for LisaBus {
             Space::SpecialIo => {
                 bus_access_word(acc, waits, self, Self::special_read, Self::special_write)
             }
-            Space::Io => self.io_access(acc, waits),
+            Space::Io => {
+                let response = self.io_access(acc, waits);
+                self.time_bus(response)
+            }
         };
         if acc.write && matches!(response, BusResponse::Ack { .. }) {
             self.force_errors();
@@ -795,6 +828,8 @@ impl Bus<Address, Byte> for LisaBus {
         self.force_bad_parity = false;
         self.soft_error = false;
         self.hard_error = false;
+        self.bus_timer_expired = false;
+        self.bus_timeout = false;
         self.scc = Scc::new(SCC_RTXC_FREQUENCY);
         if let Some(pfg) = &mut self.pfg {
             pfg.reset();
