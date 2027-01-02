@@ -64,6 +64,11 @@ const MEMORY_SLOT: Ticks = 4;
 /// the wait is always the same.
 const VIA_WAITS_2_10: Ticks = 3;
 
+/// Wait states of the registers of the CPU board. The select of an I/O access goes through a
+/// flip-flop before it gives DTACK, which then misses the clock where memory gives it
+/// (050-4009-H sheets 2 and 5).
+const CPU_BOARD_WAITS: Ticks = 1;
+
 /// Size of the physical main memory space
 const RAM_SPACE: usize = 2 * 1024 * 1024;
 
@@ -616,6 +621,13 @@ impl LisaBus {
                 self,
                 |bus, addr, len| bus.slots.read(addr, len),
                 |bus, addr, len, val| bus.slots.write(addr, len, val),
+            ),
+            0xE000..=0xFFFF => bus_access_word(
+                acc,
+                waits + CPU_BOARD_WAITS,
+                self,
+                Self::io_read,
+                Self::io_write,
             ),
             _ => bus_access_word(acc, waits, self, Self::io_read, Self::io_write),
         }
