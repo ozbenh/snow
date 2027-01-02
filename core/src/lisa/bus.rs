@@ -59,6 +59,11 @@ const AUDIO_FREQUENCY: Ticks = 22050;
 /// and the video
 const MEMORY_SLOT: Ticks = 4;
 
+/// Wait states of a VIA access on the 2/10, past its memory slot. Two flip-flops on the clock
+/// of its VIAs give DTACK (050-4033-C sheet 2). That clock has the period of a memory slot, so
+/// the wait is always the same.
+const VIA_WAITS_2_10: Ticks = 3;
+
 /// Size of the physical main memory space
 const RAM_SPACE: usize = 2 * 1024 * 1024;
 
@@ -520,12 +525,16 @@ impl LisaBus {
         result
     }
 
-    /// An access to a VIA is a 68000 VPA cycle, on the lower byte lane, and lasts a
-    /// whole cycle of the E clock.
-    fn via_cycle(&mut self, acc: BusAccess<Bus68000>) -> BusResponse {
-        let w = match self.native_clock.via_sync(&acc, C8M_PER_VIA) {
-            DeviceCycle::Stall(n) => return BusResponse::Stall(n),
-            DeviceCycle::Access(w) => w,
+    /// An access to a VIA is on the lower byte lane. It is a 68000 VPA cycle, which lasts a
+    /// whole cycle of the E clock, except on the 2/10: its I/O board gives DTACK.
+    fn via_cycle(&mut self, acc: BusAccess<Bus68000>, waits: Ticks) -> BusResponse {
+        let w = if self.model == MacModel::Lisa210 {
+            waits + VIA_WAITS_2_10
+        } else {
+            match self.native_clock.via_sync(&acc, C8M_PER_VIA) {
+                DeviceCycle::Stall(n) => return BusResponse::Stall(n),
+                DeviceCycle::Access(w) => w,
+            }
         };
         if acc.addr < VIA_KEYBOARD_BASE {
             bus_access_byte_lane::<2, 1, _, _>(
@@ -592,7 +601,7 @@ impl LisaBus {
                 Self::scc_read,
                 Self::scc_write,
             ),
-            0xD800..=0xDFFF => self.via_cycle(acc),
+            0xD800..=0xDFFF => self.via_cycle(acc, waits),
             // The cards don't drive the upper byte lane. When they answer, and how fast, isn't
             // known: an access takes the time of any other.
             0x0000..=0xBFFF => bus_access_byte_lane::<2, 1, _, _>(
