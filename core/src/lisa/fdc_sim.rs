@@ -144,6 +144,11 @@ const IST_ANY: u8 = 0x80;
 const MASK_LOWER: u8 = 0x80;
 const MASK_UPPER: u8 = 0x08;
 
+/// While the controller waits for a command, it looks at the drive this often
+const LOOK_PERIOD: Ticks = 3_112_960;
+/// How long it isn't listening then. The time is an estimate.
+const LOOK_TICKS: Ticks = 75;
+
 /// The controller's main loop goes around every 10 us
 const COMMAND_TICKS: Ticks = 51;
 
@@ -441,7 +446,15 @@ impl FdcSim {
 
     /// DSKDIAG: listening
     pub fn diag(&self) -> bool {
-        self.now >= self.ready_at
+        self.now >= self.ready_at && !self.looking_at_drive()
+    }
+
+    /// Whether the controller of a Lisa 2 is looking at its drive, between two commands
+    fn looking_at_drive(&self) -> bool {
+        let idle = !self.parked && self.command_at.is_none() && self.operation.is_none();
+        !self.lisa_1()
+            && idle
+            && (self.now - self.ready_at) % LOOK_PERIOD >= LOOK_PERIOD - LOOK_TICKS
     }
 
     /// The clock of a PFG, or None for the 6504's own
@@ -1263,6 +1276,18 @@ mod tests {
         assert_eq!(fdc.ram_read(0x18), 0xA8);
         assert_eq!(controller(ROM_ID_2_10, false).ram_read(0x18), 0x88);
         fdc.tick(START_TICKS);
+        assert!(fdc.diag());
+    }
+
+    #[test]
+    fn looks_at_the_drive_while_idle() {
+        let mut fdc = ready();
+        fdc.tick(LOOK_PERIOD - LOOK_TICKS);
+        assert!(!fdc.diag());
+        fdc.tick(LOOK_TICKS);
+        assert!(fdc.diag());
+        go(&mut fdc, GO_WAIT_IN_ROM, 0);
+        fdc.tick(LOOK_PERIOD - LOOK_TICKS - COMMAND_TICKS);
         assert!(fdc.diag());
     }
 
