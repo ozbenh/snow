@@ -120,11 +120,15 @@ pub struct LisaBus {
     /// Soft and hard memory errors are masked
     soft_error_masked: bool,
     hard_error_masked: bool,
-    /// DIAG2: writes make bad parity
+    /// DIAG1: writes make a soft error
+    force_soft_error: bool,
+    /// DIAG2: writes make a hard error, and bad parity in memory
     force_bad_parity: bool,
     /// The address (word) last written with bad parity
     bad_parity: Option<Address>,
-    /// A read found bad parity: NMI
+    /// A soft error: NMI
+    soft_error: bool,
+    /// A read found bad parity, or DIAG2 forced an error: NMI
     hard_error: bool,
     /// A15-A20, A6-A14 and access type of the last hard error
     error_address: u16,
@@ -194,8 +198,10 @@ impl LisaBus {
             video,
             soft_error_masked: true,
             hard_error_masked: true,
+            force_soft_error: false,
             force_bad_parity: false,
             bad_parity: None,
+            soft_error: false,
             hard_error: false,
             error_address: 0,
             nmi: false,
@@ -618,6 +624,8 @@ impl LisaBus {
     /// A strobe: any access sets or clears a latch, the address tells which
     fn latch_strobe(&mut self, addr: Address) {
         match addr & 0x1E {
+            0x00 => self.force_soft_error = false,
+            0x02 => self.force_soft_error = true,
             0x04 => self.force_bad_parity = false,
             0x06 => self.force_bad_parity = true,
             0x08 => self.mmu.set_seg1(false),
@@ -627,7 +635,10 @@ impl LisaBus {
             // Manual errata: on at the lower address
             0x10 => self.mmu.set_setup(true),
             0x12 => self.mmu.set_setup(false),
-            0x14 => self.soft_error_masked = true,
+            0x14 => {
+                self.soft_error_masked = true;
+                self.soft_error = false;
+            }
             0x16 => self.soft_error_masked = false,
             0x18 => self.video.set_disabled(true),
             0x1A => self.video.set_disabled(false),
@@ -643,10 +654,18 @@ impl LisaBus {
         }
     }
 
+    /// DIAG1 and DIAG2 make an error on any write of the CPU, as the gates on sheet 5 of
+    /// 050-4009-H have it. The Lisa Hardware Manual only has them do it on writes to memory.
+    fn force_errors(&mut self) {
+        self.soft_error |= self.force_soft_error && !self.soft_error_masked;
+        self.hard_error |= self.force_bad_parity && !self.hard_error_masked;
+    }
+
     /// System status: errors, and bits from the video. The error bits are active
     /// low. Bit 3, the bus timeout, never comes on. Bit 6 is low with the inverse video option.
     fn status(&self) -> u16 {
-        0xC9 | (if self.hard_error { 0 } else { 1 << 1 })
+        0xC8 | u16::from(!self.soft_error)
+            | (if self.hard_error { 0 } else { 1 << 1 })
             | self.video.status(&self.ram, self.access_ahead)
     }
 
@@ -733,13 +752,17 @@ impl Bus<Address, Byte> for LisaBus {
         let waits = (MEMORY_SLOT - now % MEMORY_SLOT) % MEMORY_SLOT;
         self.access_ahead += waits;
 
-        Ok(match space {
+        let response = match space {
             Space::Ram => bus_access_word(acc, waits, self, Self::ram_read, Self::ram_write),
             Space::SpecialIo => {
                 bus_access_word(acc, waits, self, Self::special_read, Self::special_write)
             }
             Space::Io => self.io_access(acc, waits),
-        })
+        };
+        if acc.write && matches!(response, BusResponse::Ack { .. }) {
+            self.force_errors();
+        }
+        Ok(response)
     }
 
     fn reset(&mut self, hard: bool) -> Result<bool> {
@@ -756,7 +779,9 @@ impl Bus<Address, Byte> for LisaBus {
         self.slots.reset();
         self.soft_error_masked = true;
         self.hard_error_masked = true;
+        self.force_soft_error = false;
         self.force_bad_parity = false;
+        self.soft_error = false;
         self.hard_error = false;
         self.scc = Scc::new(SCC_RTXC_FREQUENCY);
         if let Some(pfg) = &mut self.pfg {
@@ -830,7 +855,7 @@ impl Tickable for LisaBus {
 
 impl IrqSource for LisaBus {
     fn get_irq(&mut self) -> Option<u8> {
-        if self.hard_error || std::mem::take(&mut self.nmi) {
+        if self.soft_error || self.hard_error || std::mem::take(&mut self.nmi) {
             return Some(7);
         }
         if self.scc.get_irq() {
