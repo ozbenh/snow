@@ -419,11 +419,11 @@ impl FdcSim {
         {
             self.parameter_memory_changed = true;
         }
-        self.ram[n] = val;
+        let previous = std::mem::replace(&mut self.ram[n], val);
         if n == GOBYTE {
             if self.parked {
-                // Waiting for the bytes that restart it
-                if val == 0x96 && self.ram[COMMAND] == 0x69 {
+                // Waiting for $69 then $96 in the gobyte, which restart it
+                if val == 0x96 && previous == 0x69 {
                     self.reset();
                 }
             } else if val & 0x80 != 0 {
@@ -1264,6 +1264,21 @@ mod tests {
         assert_eq!(controller(ROM_ID_2_10, false).ram_read(0x18), 0x88);
         fdc.tick(START_TICKS);
         assert!(fdc.diag());
+    }
+
+    #[test]
+    fn restarts_from_wait_in_rom() {
+        let mut fdc = ready();
+        go(&mut fdc, GO_WAIT_IN_ROM, 0);
+        fdc.ram_write(GOBYTE, 0x96);
+        assert!(fdc.diag());
+        fdc.ram_write(GOBYTE, 0x69);
+        assert!(fdc.diag());
+        fdc.ram_write(GOBYTE, 0x96);
+        assert!(!fdc.diag());
+        fdc.tick(START_TICKS);
+        assert!(fdc.diag());
+        go(&mut fdc, GO_CLEAR_IST, 0xFF);
     }
 
     #[test]
