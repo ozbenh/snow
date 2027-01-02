@@ -166,6 +166,33 @@ const TIMING_LOOP_TICKS: Ticks = 5788;
 const WRITE_PROTECT_SENSE_CODE: [u8; 14] = [
     0x20, 0x02, 0x13, 0xA9, 0x00, 0xAA, 0xB0, 0x01, 0xCA, 0x86, 0x08, 0x85, 0x06, 0x60,
 ];
+/// 6504 code LisaTest runs from RAM, to check that the CPU gets a bus error while the
+/// controller keeps the shared RAM for itself: takes the RAM, counts, gives it back. The
+/// switches are at $0418 in the controller of the 2/5, at $0818 in that of the 2/10.
+const KEEP_RAM_CODE: [[u8; 12]; 2] = [
+    [
+        0x8D, 0x19, 0x04, 0xA2, 0xFF, 0xCA, 0xD0, 0xFD, 0x8D, 0x18, 0x04, 0x60,
+    ],
+    [
+        0x8D, 0x19, 0x08, 0xA2, 0xFF, 0xCA, 0xD0, 0xFD, 0x8D, 0x18, 0x08, 0x60,
+    ],
+];
+const KEEP_RAM_AT: usize = 0x1F4;
+/// Its 1280 cycles between the switches
+const KEEP_RAM_TICKS: Ticks = 3200;
+/// 6504 code LisaTest runs from RAM on the 2/10, to check that the CPU and the controller can
+/// use the shared RAM at the same time. It puts DSKDIAG low then high, and waits. Then it
+/// clears the gobyte, and copies RAM over itself with DSKDIAG low.
+const SHARE_RAM_CODE: [u8; 45] = [
+    0x8D, 0x1C, 0x08, 0xA2, 0x80, 0x86, 0x00, 0xCA, 0xD0, 0xFD, 0x8D, 0x1D, 0x08, 0xA0, 0x10, 0xCA,
+    0xD0, 0xFD, 0x88, 0xD0, 0xFA, 0xA9, 0x20, 0x85, 0x01, 0x84, 0x00, 0x8D, 0x1C, 0x08, 0xB1, 0x00,
+    0x91, 0x00, 0xC8, 0xD0, 0xF9, 0xCA, 0xD0, 0xF6, 0x8D, 0x1D, 0x08, 0x60, 0x00,
+];
+const SHARE_RAM_AT: usize = 0x300;
+/// When DSKDIAG goes high, when the copy starts, and when it ends, from the start of the code
+const SHARE_RAM_READY: Ticks = 1_620;
+const SHARE_RAM_COPY: Ticks = 53_000;
+const SHARE_RAM_END: Ticks = 2_677_000;
 /// The 6504's clock, DOTCK/10
 pub const FDC_CLOCK: Ticks = 2_037_504;
 /// From power on to listening
@@ -225,6 +252,10 @@ pub struct FdcSim {
     parked: bool,
     /// When the timing loop is over
     timing_loop_done_at: Option<Ticks>,
+    /// Until when KEEP_RAM_CODE keeps the shared RAM from the CPU
+    ram_kept_until: Ticks,
+    /// When SHARE_RAM_CODE started
+    share_ram_since: Option<Ticks>,
     /// The clock a PFG gives the 6504, instead of its own
     clock: Option<Ticks>,
     /// The lower drive, and on a Lisa 1 the upper drive first, once the machine has them
@@ -250,6 +281,8 @@ impl FdcSim {
             operation: None,
             parked: false,
             timing_loop_done_at: None,
+            ram_kept_until: 0,
+            share_ram_since: None,
             clock: None,
             drives: (0..if rom_id == ROM_ID_LISA_1 { 2 } else { 1 })
                 .map(|_| None)
@@ -319,6 +352,8 @@ impl FdcSim {
         self.command_at = None;
         self.operation = None;
         self.parked = false;
+        self.ram_kept_until = 0;
+        self.share_ram_since = None;
     }
 
     /// The Lisa 1's controller, with two Twiggy drives
@@ -446,6 +481,9 @@ impl FdcSim {
 
     /// DSKDIAG: listening
     pub fn diag(&self) -> bool {
+        if let Some(since) = self.share_ram_since {
+            return (SHARE_RAM_READY..SHARE_RAM_COPY).contains(&(self.now - since));
+        }
         self.now >= self.ready_at && !self.looking_at_drive()
     }
 
@@ -455,6 +493,11 @@ impl FdcSim {
         !self.lisa_1()
             && idle
             && (self.now - self.ready_at) % LOOK_PERIOD >= LOOK_PERIOD - LOOK_TICKS
+    }
+
+    /// For how long the controller still keeps the shared RAM from the CPU
+    pub fn ram_kept_for(&self) -> Ticks {
+        self.ram_kept_until.saturating_sub(self.now)
     }
 
     /// The clock of a PFG, or None for the 6504's own
@@ -564,6 +607,16 @@ impl FdcSim {
             self.timing_loop_done_at = None;
             self.ram[GOBYTE] = 0xFF;
         }
+        if let Some(since) = self.share_ram_since {
+            if (since + SHARE_RAM_COPY..since + SHARE_RAM_COPY + ticks).contains(&self.now) {
+                // The address of the RAM it copies
+                self.ram[COMMAND] = 0x20;
+                self.ram[GOBYTE] = 0;
+            }
+            if self.now >= since + SHARE_RAM_END {
+                self.share_ram_since = None;
+            }
+        }
         if self.command_at.is_some_and(|t| self.now >= t) {
             self.command_at = None;
             let imalive = self.imalive();
@@ -645,7 +698,20 @@ impl FdcSim {
                     self.timing_loop_done_at = Some(self.now + ticks);
                     return;
                 }
-                if usize::from(target) == TIMING_LOOP_AT
+                if usize::from(target) == SHARE_RAM_AT
+                    && self.ram[SHARE_RAM_AT..SHARE_RAM_AT + SHARE_RAM_CODE.len()] == SHARE_RAM_CODE
+                {
+                    self.share_ram_since = Some(self.now);
+                    self.ram[GOBYTE] = 0x80;
+                    return;
+                }
+                if usize::from(target) == KEEP_RAM_AT
+                    && KEEP_RAM_CODE
+                        .iter()
+                        .any(|code| self.ram[KEEP_RAM_AT..].starts_with(code))
+                {
+                    self.ram_kept_until = self.now + KEEP_RAM_TICKS;
+                } else if usize::from(target) == TIMING_LOOP_AT
                     && self.ram[TIMING_LOOP_AT..TIMING_LOOP_AT + WRITE_PROTECT_SENSE_CODE.len()]
                         == WRITE_PROTECT_SENSE_CODE
                 {
@@ -1531,6 +1597,38 @@ mod tests {
             assert_eq!(fdc.ram[0x08], if protect { 0xFF } else { 0 });
             assert_eq!(fdc.ram[0x06], 0);
         }
+    }
+
+    #[test]
+    fn lisatest_keeps_the_ram() {
+        for (rom_id, code) in [ROM_ID_2_5, ROM_ID_2_10].into_iter().zip(&KEEP_RAM_CODE) {
+            let mut fdc = controller(rom_id, false);
+            fdc.tick(START_TICKS);
+            fdc.ram[KEEP_RAM_AT..KEEP_RAM_AT + code.len()].copy_from_slice(code);
+            fdc.ram_write(ADRH, 0x01);
+            go(&mut fdc, GO_CALL, 0xF4);
+            assert_eq!(fdc.ram_kept_for(), KEEP_RAM_TICKS);
+            fdc.tick(KEEP_RAM_TICKS);
+            assert_eq!(fdc.ram_kept_for(), 0);
+        }
+    }
+
+    #[test]
+    fn lisatest_shares_the_ram() {
+        let mut fdc = controller(ROM_ID_2_10, false);
+        fdc.tick(START_TICKS);
+        fdc.ram[SHARE_RAM_AT..SHARE_RAM_AT + SHARE_RAM_CODE.len()].copy_from_slice(&SHARE_RAM_CODE);
+        fdc.ram_write(ADRH, 0x03);
+        fdc.ram_write(COMMAND, 0);
+        fdc.ram_write(GOBYTE, GO_CALL);
+        fdc.tick(COMMAND_TICKS);
+        assert!(!fdc.diag() && fdc.ram_read(GOBYTE) != 0);
+        fdc.tick(SHARE_RAM_READY);
+        assert!(fdc.diag() && fdc.ram_read(GOBYTE) != 0);
+        fdc.tick(SHARE_RAM_COPY - SHARE_RAM_READY);
+        assert!(!fdc.diag() && fdc.ram_read(GOBYTE) == 0);
+        fdc.tick(SHARE_RAM_END - SHARE_RAM_COPY);
+        assert!(fdc.diag());
     }
 
     fn double_sided_disk() -> Box<Disk> {

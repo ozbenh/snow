@@ -577,6 +577,21 @@ impl LisaBus {
         }
     }
 
+    /// The CPU waits for the shared RAM while the floppy controller keeps it
+    fn fdc_cycle(&mut self, acc: BusAccess<Bus68000>, waits: Ticks) -> BusResponse {
+        match self.fdc.ram_kept_for() {
+            0 => bus_access_byte_lane::<2, 1, _, _>(
+                acc,
+                waits,
+                self,
+                Self::fdc_read,
+                Self::fdc_write,
+            ),
+            wait if wait > BUS_TIMEOUT || self.bus_timer_expired => BusResponse::BusError,
+            wait => BusResponse::Stall(wait),
+        }
+    }
+
     /// The shared RAM of the floppy controller is on the lower byte lane
     fn fdc_read(&mut self, addr: Address, _len: u32) -> Option<u32> {
         Some(u32::from(self.fdc.ram_read((addr as usize & 0xFFF) >> 1)))
@@ -608,13 +623,7 @@ impl LisaBus {
 
     fn io_access(&mut self, acc: BusAccess<Bus68000>, waits: Ticks) -> BusResponse {
         match acc.addr {
-            0xC000..=0xCFFF => bus_access_byte_lane::<2, 1, _, _>(
-                acc,
-                waits,
-                self,
-                Self::fdc_read,
-                Self::fdc_write,
-            ),
+            0xC000..=0xCFFF => self.fdc_cycle(acc, waits),
             0xD000..=0xD3FF => bus_access_byte_lane::<2, 1, _, _>(
                 acc,
                 waits,
