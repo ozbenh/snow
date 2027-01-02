@@ -29,7 +29,7 @@ const CPU_PER_STATE: Ticks = 4;
 /// Size of the 16-bit words the video scans
 const DOTS_PER_WORD: usize = 16;
 
-/// A line counts as displayed if vertical sync is off this far into it
+/// A line counts as displayed if it is still in the picture this far into it
 const FIRST_WORDS_OF_LINE: usize = 6;
 
 /// Size of the area of RAM that the video latch can select
@@ -43,6 +43,11 @@ const PROM_NOT_VSYNC: u8 = 1 << 1;
 const PROM_NOT_INTERRUPT: u8 = 1 << 5;
 const PROM_CSYNC: u8 = 1 << 4;
 const PROM_SERIAL: u8 = 1 << 7;
+
+/// Bit of the video address that is on once the picture is over
+const ADDRESS_PICTURE_OVER: u16 = 1 << 14;
+/// Bit of the video address that the end of frame output waits for
+const ADDRESS_END_OF_FRAME: u16 = 1 << 7;
 
 // The PROMs that Snow makes when there is no PROM file.
 //
@@ -89,8 +94,9 @@ type Run = (usize, &'static [u8]);
 ///
 /// In the picture, bit 8 changes every 256 words and means nothing, so banks 0 and 1 are the
 /// same. The picture has just under 16384 words, so bit 14 goes on right after it. Bit 8 goes
-/// on 256 words later, partway through the last line: bank 3 only gives the rest of that line,
-/// and its first states are never reached.
+/// on 256 words later, partway through a line: bank 3 gives the rest of that line and the lines
+/// after it. The frame ends at the end of the first of them with bit 7 of the video address on,
+/// 128 words later. The PROM doesn't see that bit: it gates the end of frame output.
 type Lines = [&'static [Run]; 4];
 
 /// What the PROM has after the end of a line. The counter never gets there.
@@ -137,7 +143,7 @@ const VSYNC_STANDARD: &[Run] = &[
     (8, &[NOT_REACHED]),
 ];
 
-/// The rest of the last line of the frame, after vertical sync
+/// The lines after vertical sync, up to the end of the frame
 const END_OF_FRAME_STANDARD: &[Run] = &[
     (3, &[HSYNC | VINT, HSYNC | VINT | BLANK]),
     (1, &[HSYNC | VINT]),
@@ -184,7 +190,7 @@ const VSYNC_SCREEN_KIT: &[Run] = &[
     (16, &[NOT_REACHED]),
 ];
 
-/// The rest of the last line of the frame, after vertical sync
+/// The lines after vertical sync, up to the end of the frame
 const END_OF_FRAME_SCREEN_KIT: &[Run] = &[
     (7, &[HSYNC | VINT | BLANK]),
     (1, &[VINT | BLANK]),
@@ -404,14 +410,14 @@ impl LisaVideo {
         loop {
             let index = counter
                 | (usize::from(address & (1 << 8) != 0) << 6)
-                | (usize::from(address & (1 << 14) != 0) << 7);
+                | (usize::from(address & ADDRESS_PICTURE_OVER != 0) << 7);
             let outputs = self.prom[index];
             states.push(State { address, outputs });
 
             if outputs & PROM_NOT_BLANK != 0 {
-                // Vertical sync starts some words into its first line, which the
-                // PROM doesn't blank
-                if outputs & PROM_NOT_VSYNC != 0 {
+                // The picture ends some words into the first line of the vertical
+                // retrace, where the PROM doesn't blank every word
+                if address & ADDRESS_PICTURE_OVER == 0 {
                     width = width.max(x + DOTS_PER_WORD);
                     if x == FIRST_WORDS_OF_LINE * DOTS_PER_WORD {
                         height = height.max(y + 1);
@@ -419,7 +425,7 @@ impl LisaVideo {
                 }
                 address = address.wrapping_add(1);
             }
-            if outputs & PROM_END_OF_FRAME != 0 {
+            if outputs & PROM_END_OF_FRAME != 0 && address & ADDRESS_END_OF_FRAME != 0 {
                 break;
             }
             if outputs & PROM_END_OF_LINE != 0 {
@@ -632,7 +638,7 @@ impl DisplayFunction for LisaVideo {
     }
 }
 
-/// A PROM with a frame of one line of 8 words, for the tests that make a Lisa
+/// A PROM with a frame of 16 lines of 8 words, for the tests that make a Lisa
 #[cfg(test)]
 pub(crate) fn test_prom() -> Vec<u8> {
     let mut prom = vec![PROM_NOT_BLANK | PROM_NOT_VSYNC | PROM_NOT_INTERRUPT; PROM_SIZE];
@@ -659,7 +665,7 @@ mod tests {
     #[test]
     fn the_prom_of_the_tests_has_a_frame() {
         let video = LisaVideo::new(&test_prom());
-        assert_eq!((video.width, video.height), (8 * DOTS_PER_WORD, 1));
+        assert_eq!((video.width, video.height), (8 * DOTS_PER_WORD, 16));
     }
 
     #[test]
@@ -667,11 +673,11 @@ mod tests {
         let mut p = prom();
         p[0] |= PROM_SERIAL;
         p[3] &= !PROM_END_OF_LINE;
-        p[7] |= PROM_END_OF_FRAME;
+        p[7] |= PROM_END_OF_LINE | PROM_END_OF_FRAME;
         let video = LisaVideo::new(&p);
         assert!(video.serial_bit(0));
         assert_eq!(video.width, 8 * DOTS_PER_WORD);
-        assert_eq!(video.height, 1);
+        assert_eq!(video.height, 16);
     }
 
     #[test]
@@ -766,8 +772,9 @@ mod tests {
 
     #[test]
     fn built_in_frames() {
-        assert_eq!(frame(&build_prom(false, None).unwrap()), (20776, 720, 364));
-        assert_eq!(frame(&build_prom(true, None).unwrap()), (20976, 608, 431));
+        // 379 lines of 56 states, and 450 lines of 48
+        assert_eq!(frame(&build_prom(false, None).unwrap()), (21224, 720, 364));
+        assert_eq!(frame(&build_prom(true, None).unwrap()), (21600, 608, 431));
     }
 
     #[test]
