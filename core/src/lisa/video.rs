@@ -473,8 +473,13 @@ impl LisaVideo {
     /// retrace (active low), video output, composite sync
     pub fn status(&self, ram: &[u8], ahead: Ticks) -> u16 {
         let state = self.state(ahead);
-        let word = self.page() + usize::from(state.address) * 2;
-        let video_bit = ram.get(word).is_some_and(|&b| b & 1 != 0);
+        // The video output comes from a shift register, loaded at the end of each state with
+        // the word read in it, and goes through an inverter: a dot is on for a 0. It is off
+        // after a blanked state.
+        let shown = self.state(ahead + self.frame_period() - CPU_PER_STATE);
+        let word = self.page() + usize::from(shown.address) * 2;
+        let video_bit =
+            shown.outputs & PROM_NOT_BLANK != 0 && ram.get(word).is_some_and(|&b| b & 1 == 0);
         (if self.interrupt { 0 } else { 1 << 2 })
             | (if video_bit { 1 << 4 } else { 0 })
             | (if state.outputs & PROM_CSYNC != 0 {
@@ -694,6 +699,21 @@ mod tests {
         video.set_disabled(true);
         assert!(!video.irq());
         assert_eq!(video.status(&ram, 0) & (1 << 2), 1 << 2);
+    }
+
+    #[test]
+    fn video_bit_is_a_word_late() {
+        let mut p = prom();
+        p[1] &= !PROM_NOT_BLANK;
+        p[3] |= PROM_END_OF_FRAME;
+        let mut video = LisaVideo::new(&p);
+        video.latch = 0;
+        let mut ram = vec![0xFF; 1 << 21];
+        ram[0] = 0;
+        let bits: Vec<_> = (0..4)
+            .map(|state| video.status(&ram, state * CPU_PER_STATE) & (1 << 4) != 0)
+            .collect();
+        assert_eq!(bits, [false, true, false, false]);
     }
 
     #[test]
