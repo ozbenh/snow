@@ -644,9 +644,9 @@ impl LisaBus {
     }
 
     /// System status: errors, and bits from the video. The error bits are active
-    /// low. Bit 6 is low with the inverse video option.
+    /// low. Bit 3, the bus timeout, never comes on. Bit 6 is low with the inverse video option.
     fn status(&self) -> u16 {
-        0xC1 | (if self.hard_error { 0 } else { 1 << 1 })
+        0xC9 | (if self.hard_error { 0 } else { 1 << 1 })
             | self.video.status(&self.ram, self.access_ahead)
     }
 
