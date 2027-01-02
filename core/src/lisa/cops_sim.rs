@@ -58,6 +58,8 @@ const MODE_SET: u8 = 1 << 3;
 const MODE_STAY_ON: u8 = 1 << 2;
 const MODE_TIMER: u8 = 1 << 1;
 const MODE_CLOCK_MASK: u8 = 0b11;
+/// The clock runs, the timer doesn't
+const MODE_CLOCK_ONLY: u8 = 0b01;
 
 #[derive(Serialize, Deserialize)]
 pub struct CopsSim {
@@ -398,7 +400,8 @@ impl CopsSim {
             if self.clock_mode & MODE_CLOCK_MASK == MODE_CLOCK_MASK {
                 self.power_on = true;
             }
-            self.clock_mode &= !MODE_TIMER;
+            // The timer is done, and the clock goes on
+            self.clock_mode = (self.clock_mode & !MODE_CLOCK_MASK) | MODE_CLOCK_ONLY;
             self.send_reset_code(CODE_TIMER);
             return;
         }
@@ -677,6 +680,29 @@ mod tests {
         cops.digits[DIGIT_HOUR..].copy_from_slice(&[2, 3, 5, 9, 5, 9, 9]);
         cops.tick_tenth();
         assert_eq!(&cops.digits[DIGIT_DAY..], &[0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn clock_goes_on_after_the_timer() {
+        let mut cops = CopsSim::new();
+        // The clock stops while the timer is set to 1 s
+        cops.command(0x2C);
+        for digit in [0, 0, 0, 0, 1] {
+            cops.command(0x10 | digit);
+        }
+        cops.command(0x26);
+        cops.digits[DIGIT_SECOND..].fill(0);
+        for _ in 0..20 {
+            cops.tick_tenth();
+        }
+        assert_eq!(
+            run(&mut cops, LOOP_TICKS * 4, IDLE),
+            [RESET_CODE, CODE_TIMER]
+        );
+        for _ in 0..10 {
+            cops.tick_tenth();
+        }
+        assert_eq!(cops.digits[DIGIT_SECOND..], [0, 3, 0]);
     }
 
     #[test]
